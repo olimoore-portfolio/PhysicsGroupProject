@@ -1,0 +1,781 @@
+import numpy as np
+import matplotlib
+import sys
+import os
+import urllib.request
+
+
+def check_environment():
+    try:
+        from IPython import get_ipython
+        ipython = get_ipython()
+        
+        if ipython is None:
+            return True
+            
+        backend = matplotlib.get_backend().lower()
+        if 'qt' in backend and matplotlib.is_interactive():
+            return True
+        else:
+            return False
+            
+    except Exception:
+        return True
+
+if not check_environment():
+    import matplotlib.pyplot as plt
+    
+    warning_fig = plt.figure(figsize=(8, 4))
+    warning_fig.patch.set_facecolor('black')
+    ax = warning_fig.add_subplot(111)
+    ax.set_facecolor('black')
+    ax.axis('off')
+    
+    warning_text = (
+        "ACTION REQUIRED:\n"
+        "1. Go to your Console.\n"
+        "2. Type the following command:\n"
+        "   %matplotlib qt\n"
+        "3. Press Enter.\n"
+        "4. Re-run this script.\n"
+    )
+    
+    ax.text(0.5, 0.5, warning_text, 
+            ha='center', va='center', 
+            fontsize=14, 
+            color='red', 
+            weight='bold',
+            fontfamily='monospace',
+            transform=ax.transAxes)
+    
+    plt.tight_layout()
+    plt.show()
+    
+    print("\n" + "-"*60)
+    print("Please run '%matplotlib qt' first.")
+    print("-"*60 + "\n")
+    
+    sys.exit(1)
+    
+import matplotlib.pyplot as plt
+from matplotlib.widgets import TextBox, Button
+import matplotlib.image as mpimg
+from mpl_toolkits.mplot3d import Axes3D
+
+
+#ui styling configuration
+BG_COLOR = '#0E1117'        
+TEXT_COLOR = '#FAFAFA' 
+GRID_COLOR = '#444444'      
+WIDGET_BG = '#262730'        
+WIDGET_HOVER = '#3A3B44'   
+
+SUCCESS_COLOR = '#00C853'
+WARN_COLOR = '#FFAB00'      
+FAIL_COLOR = '#D50000'     
+
+#visualization palette
+LASER_COLOR = '#FF4D4D'  
+ACTUAL_COLOR = '#00BFFF'   
+MEASURED_COLOR = '#FFD700' 
+FILTERED_COLOR = '#00FF7F' 
+
+EARTH_POS = [500, 500, 800]
+MARS_POS = [2500, 2500, 1700]
+MOON_POS = [800, 500, 800] 
+
+VELOCITY_VECTOR = [25, 15, 12] 
+
+TEXTURE_FILES = {
+    "earth_texture.jpg": "https://www.solarsystemscope.com/textures/download/2k_earth_daymap.jpg",
+    "mars_texture.jpg": "https://www.solarsystemscope.com/textures/download/2k_mars.jpg",
+    "moon_texture.jpg": "https://www.solarsystemscope.com/textures/download/2k_moon.jpg"
+}
+
+def download_textures():
+    #fetch assets if missing locally
+    for filename, url in TEXTURE_FILES.items():
+        if not os.path.exists(filename):
+            print(f"Downloading asset: {filename}...")
+            try:
+                urllib.request.urlretrieve(url, filename)
+                print(f"Download complete: {filename}")
+            except Exception as e:
+                print(f"[ERROR] Failed to download {filename}: {e}")
+
+download_textures()
+
+try:
+    EARTH_TEXTURE = mpimg.imread('earth_texture.jpg')
+    MARS_TEXTURE = mpimg.imread('mars_texture.jpg')
+    MOON_TEXTURE = mpimg.imread('moon_texture.jpg')
+except FileNotFoundError:
+    print("Textures not found. Running in fallback mode (colored spheres).")
+    EARTH_TEXTURE = None
+    MARS_TEXTURE = None
+    MOON_TEXTURE = None
+
+
+#randomize params to prevent same answers
+P_TRANS_W = np.random.randint(5, 15)       
+G_T_DB = np.random.randint(120, 130)       
+G_R_DB = np.random.randint(100, 110)       
+L_S_DB = np.random.randint(-260, -240)     
+L_POINTING_DB = np.random.randint(-5, -2)  
+
+ETA_T = np.round(np.random.uniform(0.7, 0.9), 2)    
+ETA_R = np.round(np.random.uniform(0.6, 0.8), 2)    
+ETA_ATM = np.round(np.random.uniform(0.8, 0.95), 2) 
+
+THRESHOLD_POWER_W = 1.5e-13 
+
+def calculate_link_budget(p_trans, gt_db, gr_db, ls_db, ltp_db, eta_t, eta_r, eta_atm):  
+    #compute received power via linear factor conversion
+    total_db_margin = gt_db + gr_db + ls_db + ltp_db
+    linear_db_factor = 10**(total_db_margin / 10)
+    total_eta_factor = eta_t * eta_r * eta_atm
+    
+    return p_trans * linear_db_factor * total_eta_factor
+
+def format_sci_notation_tex(num, precision=2):
+    if num == 0: return "0"
+    exponent = int(np.floor(np.log10(abs(num))))
+    mantissa = num / 10**exponent
+    return f"${mantissa:.{precision}f} \\times 10^{{{exponent}}}$"
+
+P_RECD_ACTUAL = calculate_link_budget(
+    P_TRANS_W, G_T_DB, G_R_DB, L_S_DB, L_POINTING_DB, ETA_T, ETA_R, ETA_ATM
+)
+
+dt = 1.0 
+
+#state transition matrix
+PHI = np.array([
+    [1, 0, 0, dt, 0, 0],
+    [0, 1, 0, 0, dt, 0],
+    [0, 0, 1, 0, 0, dt],
+    [0, 0, 0, 1, 0, 0],
+    [0, 0, 0, 0, 1, 0],
+    [0, 0, 0, 0, 0, 1]
+])
+
+H = np.array([
+    [1, 0, 0, 0, 0, 0], 
+    [0, 1, 0, 0, 0, 0], 
+    [0, 0, 1, 0, 0, 0]
+])
+
+R_MAT = np.array([
+    [50.0, 15.0, 0.0],
+    [15.0, 50.0, 0.0],
+    [0.0,  0.0, 50.0]
+])
+
+#process noise covariance
+Q_MAT = np.eye(6) * 0.1
+
+#prior error covariance
+P_PRIOR_MAT = np.diag([10.0, 10.0, 10.0, 1.0, 1.0, 1.0])
+
+#compute theoretical optimal gain for validation
+M_k = PHI @ P_PRIOR_MAT @ PHI.T + Q_MAT
+S = H @ M_k @ H.T + R_MAT
+OPTIMAL_K_MATRIX = M_k @ H.T @ np.linalg.inv(S)
+
+#print("OPTIMAL KALMAN GAIN (ANSWER)")
+#print(np.round(OPTIMAL_K_MATRIX, 4))
+
+
+
+def run_simulation(has_sufficient_power=True, K_Matrix=None):
+    G_SCALED = 5e5  
+    sim_true_noise_std = 0.5 
+    num_steps = 95 
+    
+    trueState = np.zeros((num_steps, 3))
+    measurements = np.zeros((num_steps, 3)) 
+    measurements[:] = np.nan #init as nan for signal loss
+    
+    current_pos = np.array(EARTH_POS, dtype=float)
+    current_vel = np.array(VELOCITY_VECTOR, dtype=float)
+    mars_pos_np = np.array(MARS_POS, dtype=float)
+
+
+    for i in range(num_steps):
+        vec_to_mars = mars_pos_np - current_pos
+        dist_sq = np.sum(vec_to_mars**2)
+        dist = np.sqrt(dist_sq)
+        
+        accel_scalar = G_SCALED / dist_sq
+        accel_vec = (vec_to_mars / dist) * accel_scalar
+        
+        current_vel += accel_vec
+        current_pos += current_vel
+        
+        trueState[i, :] = current_pos + np.random.normal(0, sim_true_noise_std, 3)
+
+    signal_loss_step = 20
+    
+    for i in range(num_steps):
+        if has_sufficient_power or i < signal_loss_step:
+            noise = np.random.multivariate_normal([0,0,0], R_MAT)
+            measurements[i, :] = trueState[i, :] + noise
+        else:
+            measurements[i, :] = [np.nan, np.nan, np.nan]
+
+    #execute kalman filter
+    estimatedState = np.zeros((num_steps, 3))
+    
+    x_k_est = np.array([
+        [EARTH_POS[0]], [EARTH_POS[1]], [EARTH_POS[2]],
+        [VELOCITY_VECTOR[0] * 0.8], 
+        [VELOCITY_VECTOR[1] * 1.2], 
+        [VELOCITY_VECTOR[2] * 1.0]  
+    ])
+    
+    if K_Matrix is None:
+        K_Matrix = OPTIMAL_K_MATRIX
+
+    for i in range(num_steps):
+        #prediction step
+        x_k_pred = PHI @ x_k_est
+        
+        #update step
+        current_meas = measurements[i, :]
+        
+        if not np.isnan(current_meas[0]):
+            y = current_meas.reshape(-1, 1) - H @ x_k_pred
+            x_k_est = x_k_pred + K_Matrix @ y
+        else:
+            x_k_est = x_k_pred
+        
+        estimatedState[i, 0] = x_k_est[0, 0]
+        estimatedState[i, 1] = x_k_est[1, 0]
+        estimatedState[i, 2] = x_k_est[2, 0]
+
+    return trueState, measurements, estimatedState
+
+
+
+def create_textured_sphere(ax, radius, center, texture_img, name, fallback_cmap_name, u_res=60, v_res=30):
+    #map texture to spherical surface
+    u = np.linspace(0, 2 * np.pi, u_res) 
+    v = np.linspace(0, np.pi, v_res)     
+    
+    x = center[0] + radius * np.cos(u)[:, None] * np.sin(v)[None, :]
+    y = center[1] + radius * np.sin(u)[:, None] * np.sin(v)[None, :]
+    z = center[2] + radius * np.cos(v)[None, :]
+    
+    #optimization for performance
+    if texture_img is not None:
+        if texture_img.dtype == 'uint8':
+            img_data = texture_img / 255.0
+        else:
+            img_data = texture_img
+            
+        if img_data.ndim == 2: 
+            img_data = np.stack((img_data,)*3, axis=-1)
+        if img_data.shape[2] == 4: 
+            img_data = img_data[:, :, :3]
+            
+        u_tex = np.linspace(0, img_data.shape[1]-1, len(u)).astype(int)
+        v_tex = np.linspace(0, img_data.shape[0]-1, len(v)).astype(int)
+        
+        colors_mapped = img_data[v_tex, :][:, u_tex, :]
+        
+        facecolors = (
+            colors_mapped[:-1, :-1] +
+            colors_mapped[1:, :-1] +
+            colors_mapped[:-1, 1:] +
+            colors_mapped[1:, 1:]
+        ) / 4.0
+        
+        facecolors = np.transpose(facecolors, (1, 0, 2))
+
+        ax.plot_surface(x, y, z, facecolors=facecolors, rstride=2, cstride=2,
+                        linewidth=0, antialiased=True, shade=False)
+    else:
+        #render colored sphere if textures missing
+        cmap = plt.get_cmap(fallback_cmap_name)
+        norm = plt.Normalize(z.min(), z.max())
+        colors = cmap(norm(z))
+        ax.plot_surface(x, y, z, facecolors=colors, alpha=0.9, rstride=2, cstride=2, 
+                        linewidth=0, antialiased=True)
+
+def create_atmosphere(ax, radius, center, color, u_res=40, v_res=20):
+    u = np.linspace(0, 2 * np.pi, u_res)
+    v = np.linspace(0, np.pi, v_res)
+    
+    x = center[0] + radius * np.cos(u)[:, None] * np.sin(v)[None, :]
+    y = center[1] + radius * np.sin(u)[:, None] * np.sin(v)[None, :]
+    z_base = radius * np.cos(v)[None, :]
+    z = center[2] + np.broadcast_to(z_base, (len(u), len(v)))
+
+    ax.plot_surface(x, y, z, color=color, alpha=0.1, rstride=5, cstride=5, 
+                    linewidth=0, antialiased=True)
+
+def create_2d_starfield(fig, num_stars=750):
+    #create starry background layer
+    ax_starfield = fig.add_axes([0, 0, 1, 1], zorder=0)
+    ax_starfield.set_facecolor(BG_COLOR)
+    ax_starfield.axis('off')
+
+    star_x = np.random.uniform(0, 1, num_stars)
+    star_y = np.random.uniform(0, 1, num_stars)
+    
+    sizes = np.random.choice([0.5, 1, 1.5], num_stars, p=[0.5, 0.4, 0.1])
+    alphas = np.random.uniform(0.2, 0.8, num_stars)
+    colors = np.random.choice(['#FFFFFF', '#E8F3FF', '#FFF8E8'], num_stars, p=[0.8, 0.1, 0.1])
+    
+    ax_starfield.scatter(star_x, star_y, s=sizes, color=colors, alpha=alphas, 
+                         transform=ax_starfield.transAxes)
+    
+def is_line_of_sight_clear(p_start, p_end, p_blocker, r_blocker):
+    #calculate vector intersection with sphere
+    p_start = np.array(p_start)
+    p_end = np.array(p_end)
+    p_blocker = np.array(p_blocker)
+    
+    v_line = p_end - p_start
+    v_start_to_blocker = p_blocker - p_start
+    
+    line_mag_sq = np.dot(v_line, v_line)
+    if line_mag_sq == 0: return True 
+        
+    t = np.dot(v_start_to_blocker, v_line) / line_mag_sq
+    
+    if t < 0.0: p_closest = p_start
+    elif t > 1.0: p_closest = p_end
+    else: p_closest = p_start + t * v_line
+        
+    dist_vec = p_blocker - p_closest
+    dist_sq = np.dot(dist_vec, dist_vec)
+    
+    return dist_sq >= (r_blocker**2)
+
+
+fig = plt.figure(figsize=(17, 9)) 
+fig.set_facecolor(BG_COLOR)
+create_2d_starfield(fig)
+
+ax = fig.add_axes([0.02, 0.15, 0.6, 0.8], projection='3d', zorder=1) 
+
+fig.text(0.5, 0.96, "DSOC Link Budget & Kalman Challenge",
+         ha='center', va='center',
+         fontsize=18, color=TEXT_COLOR, weight='bold', fontfamily='sans-serif',
+         bbox=dict(facecolor=WIDGET_BG, edgecolor=GRID_COLOR, boxstyle='round,pad=0.4', alpha=0.8),
+         zorder=5) 
+
+
+text_left_col = (
+    f"--- SYSTEM PARAMETERS ---\n"
+    f"  Power ($P_T$): {P_TRANS_W:<4.1f} W\n"
+    f"  Transmitter Gain:     {G_T_DB:<4.1f} dB\n"
+    f"  Receiver Gain:     {G_R_DB:<4.1f} dB\n"
+    f"  Loss (L_S):  {L_S_DB:<4.1f} dB\n"
+    f"  Loss (L_pt): {L_POINTING_DB:<4.1f} dB\n"
+    f"  Efficiency (Transmitted):    {ETA_T:<4.2f}\n"
+    f"  Efficiency (Received):    {ETA_R:<4.2f}\n"
+    f"  Efficiency (Atmospheric):   {ETA_ATM:<4.2f}\n\n"
+    f"--- KALMAN EQUATIONS ---\n"
+    f"  Pred: $M_k = \\Phi P_{{k-1}} \\Phi^T + Q$\n"
+    f"  Gain: $K_k = M_k H^T (H M_k H^T + R)^{{-1}}$\n\n"
+    f"--- R (Measured Noise) 3x3 ---\n"
+    f"  [[ 50,  15,   0],\n"
+    f"   [ 15,  50,   0],\n"
+    f"   [  0,   0,  50]]\n\n"
+    f"--- H (Observed) 3x6 ---\n"
+    f"  [[ 1, 0, 0, 0, 0, 0],\n"
+    f"   [ 0, 1, 0, 0, 0, 0],\n"
+    f"   [ 0, 0, 1, 0, 0, 0]]"
+)
+
+text_right_col = (
+    f"--- P (Prior Cov) 6x6 ---\n"
+    f"  [[10, 0, 0, 0, 0, 0],\n"
+    f"   [ 0,10, 0, 0, 0, 0],\n"
+    f"   [ 0, 0,10, 0, 0, 0],\n"
+    f"   [ 0, 0, 0, 1, 0, 0],\n"
+    f"   [ 0, 0, 0, 0, 1, 0],\n"
+    f"   [ 0, 0, 0, 0, 0, 1]]\n\n"
+    f"--- Q (Process) 6x6 ---\n"
+    f"  [[0.1, 0, 0, 0, 0, 0],\n"
+    f"   [ 0,0.1, 0, 0, 0, 0],\n"
+    f"   [ 0, 0,0.1, 0, 0, 0],\n"
+    f"   [ 0, 0, 0,0.1, 0, 0],\n"
+    f"   [ 0, 0, 0, 0,0.1, 0],\n"
+    f"   [ 0, 0, 0, 0, 0,0.1]]\n\n"
+    f"--- $\\Phi$ (State) 6x6 ---\n"
+    f"  [[ 1, 0, 0, 1, 0, 0],\n"
+    f"   [ 0, 1, 0, 0, 1, 0],\n"
+    f"   [ 0, 0, 1, 0, 0, 1],\n"
+    f"   [ 0, 0, 0, 1, 0, 0],\n"
+    f"   [ 0, 0, 0, 0, 1, 0],\n"
+    f"   [ 0, 0, 0, 0, 0, 1]]"
+)
+
+fig.text(0.66, 0.95, text_left_col, fontsize=11, va='top', color=TEXT_COLOR, 
+         fontfamily='monospace') 
+
+fig.text(0.83, 0.95, text_right_col, fontsize=11, va='top', color=TEXT_COLOR, 
+         fontfamily='monospace') 
+
+hint_text_box = fig.text(0.15, 0.05, '', 
+                         fontsize=10, va='bottom', color=TEXT_COLOR,
+                         fontfamily='monospace', visible=False, 
+                         bbox=dict(facecolor=WIDGET_BG, alpha=0.9, edgecolor='none', boxstyle='round,pad=0.5'))
+
+fig.text(0.5, 0.01, 'Left Click + Drag to Rotate   | Right Click + Drag to Zoom',
+         ha='center', va='bottom', fontsize=9, color=TEXT_COLOR, alpha=0.7)
+
+
+
+def update_axis_style(ax_obj):
+    ax_obj.set_facecolor('none')
+    
+    ax_obj.set_xlabel('X', color=TEXT_COLOR)
+    ax_obj.set_ylabel('Y', color=TEXT_COLOR)
+    ax_obj.set_zlabel('Z', color=TEXT_COLOR)
+    
+    ax_obj.tick_params(axis='x', colors=TEXT_COLOR)
+    ax_obj.tick_params(axis='y', colors=TEXT_COLOR)
+    ax_obj.tick_params(axis='z', colors=TEXT_COLOR)
+    
+    ax_obj.grid(color=GRID_COLOR, linestyle='--', linewidth=0.5, alpha=0.3)
+    
+    ax_obj.xaxis.pane.fill = False
+    ax_obj.yaxis.pane.fill = False
+    ax_obj.zaxis.pane.fill = False
+    ax_obj.xaxis.pane.set_edgecolor('none')
+    ax_obj.yaxis.pane.set_edgecolor('none')
+    ax_obj.zaxis.pane.set_edgecolor('none')
+    ax_obj.set_xticklabels([])
+    ax_obj.set_yticklabels([])
+    ax_obj.set_zticklabels([])
+
+def submit_and_update(event):
+    global fig, ax, hint_text_box, P_RECD_ACTUAL
+    
+    power_str = p_recd_textbox.text.strip()
+    use_power_cheat = False
+    
+    if power_str == '*':
+        use_power_cheat = True
+        user_p_val = P_RECD_ACTUAL 
+    else:
+        try:
+            user_p_val = float(power_str) if power_str else 0.0
+        except ValueError:
+            hint_text_box.set_text("ERROR: Power must be a number.")
+            hint_text_box.set_visible(True)
+            hint_text_box.set_color(FAIL_COLOR)
+            return
+
+    first_box_text = matrix_textboxes[0][0].text.strip()
+    
+    if first_box_text == '*':
+        user_matrix = OPTIMAL_K_MATRIX
+    else:
+        try:
+            temp_matrix = np.zeros((6, 3))
+            for r in range(6):
+                for c in range(3):
+                    val_str = matrix_textboxes[r][c].text.strip()
+                    if val_str == "": 
+                        temp_matrix[r,c] = 0.0 
+                    else:
+                        temp_matrix[r,c] = float(val_str)
+            user_matrix = temp_matrix
+        except ValueError:
+             hint_text_box.set_text("ERROR: Matrix values must be numbers.")
+             hint_text_box.set_visible(True)
+             hint_text_box.set_color(FAIL_COLOR)
+             return
+
+    is_power_correct = False
+    power_msg = ""
+    if P_RECD_ACTUAL != 0:
+        percent_error = abs((user_p_val - P_RECD_ACTUAL) / P_RECD_ACTUAL) * 100
+        if user_p_val > (P_RECD_ACTUAL * 1.5):
+            power_msg = "Power: TOO HIGH FOR SPACECRAFT"
+        elif percent_error < 5.0: 
+            is_power_correct = True
+            power_msg = "Power: OPTIMAL"
+        elif user_p_val > P_RECD_ACTUAL:
+             power_msg = "Power: OVERESTIMATED (>5%)"
+        else:
+            power_msg = "Power: UNDERESTIMATED (<5%)"
+
+    matrix_diff = np.linalg.norm(user_matrix - OPTIMAL_K_MATRIX)
+    is_kalman_correct = matrix_diff < 0.5
+    
+    matrix_msg = ""
+    if is_kalman_correct:
+        matrix_msg = "Filter: STABLE"
+    else:
+        off_diag_user = abs(user_matrix[0,1]) + abs(user_matrix[1,0])
+        off_diag_opt = abs(OPTIMAL_K_MATRIX[0,1]) + abs(OPTIMAL_K_MATRIX[1,0])
+        user_diag_mean = np.mean(np.diag(user_matrix))
+        opt_diag_mean = np.mean(np.diag(OPTIMAL_K_MATRIX))
+        
+        if off_diag_user < 0.001 and off_diag_opt > 0.01:
+             matrix_msg = "Filter: Missing Cross-Talk (Off-diagonals)"
+        elif user_diag_mean > opt_diag_mean:
+             matrix_msg = "Filter: Gain too HIGH (Jitter)"
+        else:
+             matrix_msg = "Filter: Gain too LOW (Lag)"
+
+    #construct feedback message
+    if is_power_correct and is_kalman_correct:
+        ratio = user_p_val / THRESHOLD_POWER_W
+        d_max_au = 1.5 * np.sqrt(ratio)
+        d_max_m = d_max_au * 149597870700 
+        
+        exponent_m = int(np.floor(np.log10(abs(d_max_m))))
+        mantissa_m = d_max_m / 10**exponent_m
+        
+        feedback_text = (f"SUCCESS! LINK ESTABLISHED.\n"
+                         f"----------------------------\n"
+                         f"Optimal Gain K calculated correctly.\n"
+                         f"Atmospheric jitter removed.\n\n"
+                         f"Recd Power: {format_sci_notation_tex(user_p_val)} W\n"
+                         f"----------------------------\n"
+                         f"FUN FACT (Biswas et al. 2018):\n"
+                         f"With this power margin, you could\n"
+                         f"transmit data to Psyche up to:\n"
+                         f"-> {d_max_au:.2f} AU\n"
+                         f"-> {mantissa_m:.2f}e{exponent_m} Meters!")
+        box_color = SUCCESS_COLOR
+    elif is_power_correct and not is_kalman_correct:
+        feedback_text = (f"PARTIAL SUCCESS: Power is Correct!\n"
+                         f"----------------------------\n"
+                         f"{matrix_msg}\n\n"
+                         f"MATRIX HINT:\n"
+                         f"Use eq: $K = M H^T (H M H^T + R)^{{-1}}$\n"
+                         f"Recall R has off-diagonal terms!")
+        box_color = WARN_COLOR
+    elif not is_power_correct and is_kalman_correct:
+        feedback_text = (f"PARTIAL SUCCESS: Matrix is Correct!\n"
+                         f"----------------------------\n"
+                         f"{power_msg}\n\n"
+                         f"POWER HINT:\n"
+                         f"Use Link Equation:\n"
+                         f"$P_{{rx}} = P_T G_T G_R L_S L_{{pt}} \\eta_{{tot}}$\n"
+                         f"Did you include Pointing Loss & Efficiencies?")
+        box_color = WARN_COLOR
+    else:
+        feedback_text = (f"SYSTEM FAILURE: Multiple Errors\n"
+                         f"----------------------------\n"
+                         f"1. {power_msg}\n"
+                         f"2. {matrix_msg}\n\n"
+                         f"Review parameters and equations.")
+        box_color = FAIL_COLOR
+
+    hint_text_box.set_text(feedback_text)
+    hint_text_box.set_color(box_color)
+    hint_text_box.set_bbox(dict(facecolor=WIDGET_BG, alpha=0.9, edgecolor=box_color, boxstyle='round,pad=0.5'))
+    hint_text_box.set_visible(True)
+
+    true_data, meas_data, est_data = run_simulation(has_sufficient_power=is_power_correct, K_Matrix=user_matrix)
+    
+    true_x, true_y, true_z = true_data.T
+    meas_x, meas_y, meas_z = meas_data.T
+    est_x, est_y, est_z = est_data.T
+    
+    ax.cla()
+    ax.set_xlim(0, 3000); ax.set_ylim(0, 3000); ax.set_zlim(0, 2500)
+    
+    update_axis_style(ax)
+    
+    create_atmosphere(ax, 230, EARTH_POS, ACTUAL_COLOR, u_res=40, v_res=20) 
+    create_textured_sphere(ax, 200, EARTH_POS, EARTH_TEXTURE, 'Earth', 
+                           fallback_cmap_name='Blues', u_res=50, v_res=20)
+    create_atmosphere(ax, 160, MARS_POS, LASER_COLOR, u_res=20, v_res=10)      
+    create_textured_sphere(ax, 130, MARS_POS, MARS_TEXTURE, 'Mars', 
+                           fallback_cmap_name='Reds', u_res=25, v_res=10)
+    create_textured_sphere(ax, 50, MOON_POS, MOON_TEXTURE, 'Moon', 
+                           fallback_cmap_name='Greys', u_res=25, v_res=10)
+
+    #draw laser with los check
+    MARS_RADIUS = 130 
+    p_laser_drawn = False 
+    mid_step = 50
+    ref_dist_vec = np.array([true_x[mid_step], true_y[mid_step], true_z[mid_step]]) - np.array(EARTH_POS)
+    ref_distance = np.linalg.norm(ref_dist_vec)
+    
+    def draw_laser_with_label(step_idx, label_text=None):
+        nonlocal p_laser_drawn
+        p_est = [est_x[step_idx], est_y[step_idx], est_z[step_idx]]
+        has_signal = not np.isnan(meas_x[step_idx])
+        
+        if has_signal and is_line_of_sight_clear(EARTH_POS, p_est, MARS_POS, MARS_RADIUS):
+            lbl = label_text if label_text else '_nolegend_'
+            l = ax.plot([est_x[step_idx], EARTH_POS[0]], 
+                        [est_y[step_idx], EARTH_POS[1]], 
+                        [est_z[step_idx], EARTH_POS[2]], 
+                        color=LASER_COLOR, linestyle='--', linewidth=0.8, alpha=0.5, label=lbl)
+            if label_text: p_laser_drawn = True
+            
+            curr_vec = np.array(p_est) - np.array(EARTH_POS)
+            curr_dist = np.linalg.norm(curr_vec)
+            scaling_factor = (ref_distance / curr_dist) ** 2
+            local_power = user_p_val * scaling_factor
+            
+            exponent = int(np.floor(np.log10(abs(local_power)))) if local_power != 0 else 0
+            mantissa = local_power / 10**exponent if local_power != 0 else 0
+            label_str = f"$P_{{rx}} = {mantissa:.2f} \\times 10^{{{exponent}}} W$"
+            
+            ax.text(p_est[0], p_est[1], p_est[2] + 200, label_str, 
+                    color='white', fontsize=9, weight='bold', zorder=10,
+                    bbox=dict(facecolor='black', alpha=0.6, edgecolor='white', boxstyle='round,pad=0.3'))
+            return l
+        return None
+
+    p_laser_handle = draw_laser_with_label(75, "Laser Link (LoS)")
+    draw_laser_with_label(30)
+    draw_laser_with_label(60)
+
+    if not p_laser_drawn:
+        lbl = "Link Blocked" if is_power_correct else "NO SIGNAL (Power Fail)"
+        p_laser_handle, = ax.plot([], [], [], color=LASER_COLOR, linestyle='--', label=lbl)
+    else:
+        if isinstance(p_laser_handle, list): p_laser_handle = p_laser_handle[0]
+        
+    if not is_power_correct:
+        loss_x = true_x[20]
+        loss_y = true_y[20]
+        loss_z = true_z[20]
+        ax.scatter(loss_x, loss_y, loss_z, color='red', s=200, marker='x', 
+                   linewidth=3, zorder=100, label='Signal Loss Point')
+
+    p_actual, = ax.plot(true_x, true_y, true_z, color=ACTUAL_COLOR, linewidth=2.5, 
+                        label='Actual Trajectory', marker='o', markevery=[-1], markersize=8)
+    p_meas, = ax.plot(meas_x, meas_y, meas_z, color=MEASURED_COLOR, linestyle=':', 
+                      label='Measured Data', alpha=0.4) 
+    
+    filter_label = 'Filtered (Optimal)' if is_kalman_correct else 'Filter Output (Suboptimal)'
+    filter_col = FILTERED_COLOR if is_kalman_correct else FAIL_COLOR
+    p_filt, = ax.plot(est_x, est_y, est_z, color=filter_col, linewidth=2.5, 
+                      label=filter_label, marker='o', markevery=[-1], markersize=8)
+    
+    proxy_earth = plt.Line2D([0], [0], linestyle='none', marker='o', markersize=10, 
+                             markerfacecolor='#0077BE', markeredgecolor=GRID_COLOR, label='Earth')
+    proxy_mars = plt.Line2D([0], [0], linestyle='none', marker='o', markersize=10, 
+                            markerfacecolor='#C4490E', markeredgecolor=GRID_COLOR, label='Mars')
+    proxy_moon = plt.Line2D([0], [0], linestyle='none', marker='o', markersize=10, 
+                            markerfacecolor='#AAAAAA', markeredgecolor=GRID_COLOR, label='Moon')
+    
+    legend_handles = [p_actual, p_meas, p_filt, p_laser_handle, proxy_earth, proxy_mars, proxy_moon]
+    
+    for artist in ax.get_children():
+        if isinstance(artist, matplotlib.collections.PathCollection) and artist.get_label() == 'Signal Loss Point':
+            legend_handles.append(artist)
+            break
+
+    legend = ax.legend(handles=legend_handles, loc='upper left', 
+                       facecolor=WIDGET_BG, labelcolor=TEXT_COLOR, framealpha=0.7)
+    
+    ax.view_init(elev=25, azim=-140)
+    ax.dist = 8.5
+    fig.canvas.draw_idle() 
+
+
+#matrix inputs
+fig.text(0.582, 0.43, 'Kalman Gain Matrix (6x3):', color=TEXT_COLOR, weight='bold', fontsize=9)
+matrix_textboxes = []
+start_x = 0.68
+start_y = 0.42
+box_w = 0.08
+box_h = 0.035
+gap_x = 0.01
+gap_y = 0.005
+
+for row in range(6):
+    row_boxes = []
+    for col in range(3):
+        bx = start_x + (col * (box_w + gap_x))
+        by = start_y - (row * (box_h + gap_y))
+        
+        ax_box = fig.add_axes([bx, by, box_w, box_h])
+        tb = TextBox(ax_box, '', initial="", color=WIDGET_BG, hovercolor=WIDGET_HOVER)
+        tb.text_disp.set_color(TEXT_COLOR)
+        tb.text_disp.set_fontsize(9)
+        
+        tb.ax.spines['top'].set_color(GRID_COLOR)
+        tb.ax.spines['bottom'].set_color(GRID_COLOR)
+        tb.ax.spines['left'].set_color(GRID_COLOR)
+        tb.ax.spines['right'].set_color(GRID_COLOR)
+        
+        row_boxes.append(tb)
+    matrix_textboxes.append(row_boxes)
+
+
+#power input
+ax_p_box = fig.add_axes([0.68, 0.12, 0.25, 0.04])
+p_recd_textbox = TextBox(ax_p_box, 'Received Power ($W$):', initial="", 
+                    color=WIDGET_BG, hovercolor=WIDGET_HOVER)
+p_recd_textbox.label.set_color(TEXT_COLOR)
+p_recd_textbox.label.set_weight('bold') 
+p_recd_textbox.text_disp.set_color(TEXT_COLOR) 
+for spine in p_recd_textbox.ax.spines.values():
+    spine.set_edgecolor(GRID_COLOR)
+
+#submit button
+ax_submit = fig.add_axes([0.68, 0.06, 0.25, 0.04]) 
+submit_button = Button(ax_submit, 'Check Answer & Link', 
+                       color=WIDGET_BG, hovercolor=WIDGET_HOVER)
+submit_button.label.set_color(TEXT_COLOR)
+submit_button.label.set_weight('bold') 
+for spine in submit_button.ax.spines.values():
+    spine.set_edgecolor(GRID_COLOR)
+
+submit_button.on_clicked(submit_and_update)
+
+def initial_plot():
+    ax.cla()
+    plot_limits = {'x': (0, 3000), 'y': (0, 3000), 'z': (0, 2500)}
+    ax.set_xlim(plot_limits['x']); ax.set_ylim(plot_limits['y']); ax.set_zlim(plot_limits['z'])
+    
+    update_axis_style(ax)
+    
+    create_atmosphere(ax, 230, EARTH_POS, ACTUAL_COLOR, u_res=40, v_res=20) 
+    create_textured_sphere(ax, 200, EARTH_POS, EARTH_TEXTURE, 'Earth', 
+                           fallback_cmap_name='Blues', u_res=50, v_res=20)
+
+    create_atmosphere(ax, 160, MARS_POS, LASER_COLOR, u_res=20, v_res=10)      
+    create_textured_sphere(ax, 130, MARS_POS, MARS_TEXTURE, 'Mars', 
+                           fallback_cmap_name='Reds', u_res=25, v_res=10)
+    
+    create_textured_sphere(ax, 50, MOON_POS, MOON_TEXTURE, 'Moon', 
+                           fallback_cmap_name='Greys', u_res=25, v_res=10)
+    
+    true_data, _, _ = run_simulation(has_sufficient_power=True, K_Matrix=OPTIMAL_K_MATRIX) 
+    true_x, true_y, true_z = true_data.T
+
+    p_actual, = ax.plot(true_x, true_y, true_z, color=ACTUAL_COLOR, linewidth=2.5, 
+                        label='Actual Trajectory (Goal)', marker='o', markevery=[-1], markersize=8)
+
+    MARS_RADIUS = 130
+    p_spacecraft_75 = [true_x[75], true_y[75], true_z[75]]
+    if is_line_of_sight_clear(EARTH_POS, p_spacecraft_75, MARS_POS, MARS_RADIUS):
+        p_laser, = ax.plot([true_x[75], EARTH_POS[0]], [true_y[75], EARTH_POS[1]], [true_z[75], EARTH_POS[2]], 
+                           color=LASER_COLOR, linestyle='--', linewidth=0.8, alpha=0.5, label="Perfect Laser Link")
+
+    legend_handles = [p_actual, p_laser] 
+    ax.legend(handles=legend_handles, loc='upper left', 
+              facecolor=WIDGET_BG, labelcolor=TEXT_COLOR, framealpha=0.7)
+    
+    ax.view_init(elev=25, azim=-140)
+    ax.dist = 8.5
+    
+    fig.canvas.draw_idle()
+
+initial_plot()
+
+try:
+    manager = plt.get_current_fig_manager()
+    manager.window.showMaximized()
+except AttributeError:
+    pass
+
+plt.show()
